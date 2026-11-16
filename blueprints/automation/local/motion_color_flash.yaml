@@ -49,15 +49,32 @@ blueprint:
             color_rgb: {}
         brightness:
           name: Flash brightness
+          description: Brightness used for Color 1 (and Color 2, unless set below).
           default: 100
           selector:
             number: { min: 1, max: 100, unit_of_measurement: "%", mode: slider }
+        brightness_2:
+          name: Color 2 brightness
+          description: >
+            Brightness for Color 2. Leave at 0 to use the flash brightness. For a
+            breathing pulse, set both colors the same and this one low.
+          default: 0
+          selector:
+            number: { min: 0, max: 100, unit_of_measurement: "%", mode: slider }
         cycle_seconds:
           name: Seconds per color
           description: How long each color is held before switching to the other.
           default: 5
           selector:
             number: { min: 1, max: 60, unit_of_measurement: seconds, mode: slider }
+        fade:
+          name: Fade between steps
+          description: >
+            Off switches instantly (a flash). On fades over the whole step
+            (a smooth pulse), if the light supports transitions.
+          default: false
+          selector:
+            boolean: {}
         total_duration:
           name: Total flash duration
           description: How long the whole flash effect runs before restoring the light(s).
@@ -83,7 +100,11 @@ variables:
   color_1: !input color_1
   color_2: !input color_2
   brightness_pct: !input brightness
+  brightness_2_input: !input brightness_2
+  brightness_2_pct: "{{ brightness_2_input if brightness_2_input | int(0) > 0 else brightness_pct }}"
   cycle_seconds: !input cycle_seconds
+  fade: !input fade
+  step_transition: "{{ cycle_seconds if fade else 0 }}"
   total_duration: !input total_duration
   original_states: >
     {% set ns = namespace(list=[]) %}
@@ -123,6 +144,7 @@ actions:
           data:
             rgb_color: "{{ color_1 }}"
             brightness_pct: "{{ brightness_pct }}"
+            transition: "{{ step_transition }}"
         - delay:
             seconds: "{{ cycle_seconds }}"
         - action: light.turn_on
@@ -130,10 +152,11 @@ actions:
             entity_id: "{{ target_lights }}"
           data:
             rgb_color: "{{ color_2 }}"
-            brightness_pct: "{{ brightness_pct }}"
+            brightness_pct: "{{ brightness_2_pct }}"
+            transition: "{{ step_transition }}"
         - delay:
             seconds: "{{ cycle_seconds }}"
-    note: Alternates color_1/color_2 until total_duration has elapsed.
+    note: Alternates color_1/color_2 (fading if enabled) until total_duration has elapsed.
   - repeat:
       for_each: "{{ original_states }}"
       sequence:
