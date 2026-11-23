@@ -75,6 +75,15 @@ blueprint:
           default: false
           selector:
             boolean: {}
+        fallback_color_temp:
+          name: Fallback white
+          description: >
+            If a light is already showing one of the flash colors when motion
+            starts (for example, a restart cut a flash short), it is put back to
+            this white afterward instead of being left in the flash color.
+          default: 2700
+          selector:
+            color_temp: { unit: kelvin, min: 2000, max: 6500 }
         total_duration:
           name: Total flash duration
           description: How long the whole flash effect runs before restoring the light(s).
@@ -106,6 +115,7 @@ variables:
   fade: !input fade
   step_transition: "{{ cycle_seconds if fade else 0 }}"
   total_duration: !input total_duration
+  fallback_color_temp: !input fallback_color_temp
   original_states: >
     {% set ns = namespace(list=[]) %}
     {% for e in target_lights %}
@@ -158,16 +168,39 @@ actions:
             seconds: "{{ cycle_seconds }}"
     note: Alternates color_1/color_2 (fading if enabled) until total_duration has elapsed.
   - repeat:
-      for_each: "{{ original_states }}"
+      # Lights that were offline when motion started have no state to restore.
+      for_each: "{{ original_states | rejectattr('state', 'in', ['unavailable', 'unknown']) | list }}"
       sequence:
         - variables:
             item: "{{ repeat.item }}"
+            # True when the light was already in a flash color before this run,
+            # meaning an earlier flash never got restored.
+            stuck_in_flash: >-
+              {% set c = item.rgb_color %}
+              {% set ns = namespace(hit=false) %}
+              {% if c is not none %}
+                {% for f in [color_1, color_2] %}
+                  {% if (c[0]|int - f[0]|int)|abs <= 10 and (c[1]|int - f[1]|int)|abs <= 10
+                        and (c[2]|int - f[2]|int)|abs <= 10 %}
+                    {% set ns.hit = true %}
+                  {% endif %}
+                {% endfor %}
+              {% endif %}
+              {{ ns.hit }}
         - choose:
             - conditions: ["{{ item.state != 'on' }}"]
               sequence:
                 - action: light.turn_off
                   target:
                     entity_id: "{{ item.entity_id }}"
+            - conditions: ["{{ stuck_in_flash }}"]
+              sequence:
+                - action: light.turn_on
+                  target:
+                    entity_id: "{{ item.entity_id }}"
+                  data:
+                    color_temp_kelvin: "{{ fallback_color_temp }}"
+                    brightness: "{{ item.brightness }}"
             - conditions: ["{{ item.rgb_color is not none }}"]
               sequence:
                 - action: light.turn_on
@@ -183,4 +216,6 @@ actions:
               data:
                 color_temp_kelvin: "{{ item.color_temp_kelvin }}"
                 brightness: "{{ item.brightness }}"
-    note: Restores each light to its captured pre-flash state.
+    note: >-
+      Restores each light to its captured pre-flash state. A light that was
+      already in a flash color goes to the fallback white instead.
