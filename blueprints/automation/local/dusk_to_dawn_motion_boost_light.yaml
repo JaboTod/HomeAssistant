@@ -4,9 +4,9 @@ blueprint:
     Turns light(s) on at dusk (a configurable offset before sunset) at a
     baseline color/temperature and brightness, and off at dawn (a
     configurable offset after sunrise). While the light(s) are on for the
-    night, motion on an optional motion sensor temporarily boosts
-    brightness, then dims back down to the baseline brightness after a set
-    duration once motion stops re-triggering it.
+    night (sun below the horizon), motion on an optional motion sensor
+    raises them to the boost brightness for as long as motion is detected,
+    then dims them back to the baseline once motion clears.
 
     Built for exterior/porch lighting that should stay on low overnight and
     brighten when someone approaches.
@@ -92,11 +92,39 @@ blueprint:
           selector:
             number: { min: 1, max: 100, unit_of_measurement: "%", mode: slider }
         boost_duration:
-          name: Boost duration
-          description: How long to hold the boosted brightness after motion before dimming back to baseline.
-          default: 5
+          name: Hold after motion clears
+          description: >
+            The lights stay bright while motion is detected, then dim back to
+            the baseline this many minutes after motion clears (0 = right away).
+          default: 0
           selector:
-            number: { min: 1, max: 60, unit_of_measurement: minutes, mode: slider }
+            number: { min: 0, max: 60, unit_of_measurement: minutes, mode: slider }
+    exceptions:
+      name: Leave some lights off
+      icon: mdi:account-clock
+      collapsed: true
+      input:
+        skip_lights:
+          name: Lights to leave off
+          description: >
+            Optional. These lights are left off while the helper below is on,
+            for example the front window lights while guests are staying. They
+            can be part of a light group picked above.
+          default: []
+          selector:
+            entity:
+              domain: light
+              multiple: true
+        skip_entity:
+          name: Leave them off while on
+          description: >
+            Optional. While this helper is on, the lights above don't come on
+            automatically. Turning it on at night switches them off; turning
+            it off at night brings them back to the baseline.
+          default: ""
+          selector:
+            entity:
+              domain: input_boolean
 
 mode: restart
 max_exceeded: silent
@@ -108,6 +136,21 @@ variables:
   rgb_color: !input rgb_color
   baseline_brightness: !input baseline_brightness
   boost_brightness: !input boost_brightness
+  motion_sensors: !input motion_sensor
+  skip_lights: !input skip_lights
+  skip_entity: !input skip_entity
+  skipping: "{{ skip_entity != '' and is_state(skip_entity, 'on') and skip_lights | count > 0 }}"
+  # Individual lights to drive: groups are expanded so the skipped lights can be left out.
+  active_lights: >-
+    {% if skipping %}
+      {{ expand(target_lights) | map(attribute='entity_id')
+         | reject('in', skip_lights) | list }}
+    {% else %}
+      {{ target_lights }}
+    {% endif %}
+  color_data: "{{ {'color_temp_kelvin': color_temp_kelvin} if color_mode == 'color_temp' else {'rgb_color': rgb_color} }}"
+  baseline_data: "{{ dict(color_data, brightness_pct=baseline_brightness) }}"
+  boost_data: "{{ dict(color_data, brightness_pct=boost_brightness) }}"
 
 triggers:
   - trigger: sun
@@ -115,18 +158,36 @@ triggers:
     offset:
       minutes: !input sunset_offset
     id: dusk
-    note: Fires the configured number of minutes before actual sunset (offset is negative).
+    note: Fires the configured number of minutes from sunset (negative is before).
   - trigger: sun
     event: sunrise
     offset:
       minutes: !input sunrise_offset
     id: dawn
-    note: Fires the configured number of minutes after actual sunrise.
+    note: Fires the configured number of minutes from sunrise.
   - trigger: state
     entity_id: !input motion_sensor
     to: "on"
     id: motion
     note: Inert (never fires) when no motion sensor is configured — entity_id resolves to an empty list.
+  - trigger: state
+    entity_id: !input motion_sensor
+    from: "on"
+    to: "off"
+    for:
+      minutes: !input boost_duration
+    id: motion_clear
+    note: Motion has cleared (and stayed clear for the hold time, if any).
+  - trigger: state
+    entity_id: !input skip_entity
+    to: "on"
+    id: skip_on
+    note: Inert when no helper is configured.
+  - trigger: state
+    entity_id: !input skip_entity
+    from: "on"
+    to: "off"
+    id: skip_off
 
 actions:
   - choose:
@@ -136,9 +197,9 @@ actions:
         sequence:
           - action: light.turn_on
             target:
-              entity_id: "{{ target_lights }}"
-            data: "{{ {'brightness_pct': baseline_brightness, 'color_temp_kelvin': color_temp_kelvin} if color_mode == 'color_temp' else {'brightness_pct': baseline_brightness, 'rgb_color': rgb_color} }}"
-        note: Turn on at baseline color/brightness ahead of sunset.
+              entity_id: "{{ active_lights }}"
+            data: "{{ baseline_data }}"
+        note: Turn on at the dim baseline.
       - conditions:
           - condition: trigger
             id: dawn
@@ -146,28 +207,56 @@ actions:
           - action: light.turn_off
             target:
               entity_id: "{{ target_lights }}"
-        note: Turn off after sunrise.
+        note: Turn off at dawn.
       - conditions:
           - condition: trigger
             id: motion
-          - "{{ target_lights | select('is_state', 'on') | list | length > 0 }}"
+          - condition: state
+            entity_id: sun.sun
+            state: below_horizon
         sequence:
           - action: light.turn_on
             target:
-              entity_id: "{{ target_lights }}"
-            data:
-              brightness_pct: "{{ boost_brightness }}"
-            note: Boost brightness only — color is left as-is.
-          - delay:
-              minutes: !input boost_duration
+              entity_id: "{{ active_lights }}"
+            data: "{{ boost_data }}"
+        note: Full brightness in the baseline color while motion is detected.
+      - conditions:
+          - condition: trigger
+            id: motion_clear
+          - condition: state
+            entity_id: sun.sun
+            state: below_horizon
+          - "{{ motion_sensors | select('is_state', 'on') | list | length == 0 }}"
+        sequence:
           - action: light.turn_on
             target:
-              entity_id: "{{ target_lights }}"
-            data:
-              brightness_pct: "{{ baseline_brightness }}"
-            note: Dim back to baseline brightness once the boost period elapses uninterrupted.
+              entity_id: "{{ active_lights }}"
+            data: "{{ baseline_data }}"
+        note: Back to the dim baseline once every motion sensor has cleared.
+      - conditions:
+          - condition: trigger
+            id: skip_on
+          - condition: state
+            entity_id: sun.sun
+            state: below_horizon
+        sequence:
+          - action: light.turn_off
+            target:
+              entity_id: "{{ skip_lights }}"
+        note: Helper turned on at night, so switch the skipped lights off.
+      - conditions:
+          - condition: trigger
+            id: skip_off
+          - condition: state
+            entity_id: sun.sun
+            state: below_horizon
+        sequence:
+          - action: light.turn_on
+            target:
+              entity_id: "{{ skip_lights }}"
+            data: "{{ baseline_data }}"
+        note: Helper turned off at night, so bring the skipped lights back.
     note: >
-      The motion condition also requires the light(s) already be on, so
-      motion during the day (when the schedule has them off) is ignored.
-      mode: restart means fresh motion during the boost/delay restarts the
-      timer instead of stacking runs.
+      Motion only brightens the lights while the sun is down, so daytime
+      motion is ignored. Brightening and dimming are separate triggers, so a
+      restart in the middle still dims back on the next motion clear.

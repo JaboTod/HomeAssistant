@@ -1,0 +1,149 @@
+blueprint:
+  name: Shade Schedule - Open
+  description: >
+    Opens window shades once a day. How it opens is picked from a dropdown
+    helper, so it can be changed from a dashboard:
+
+
+    - **Time of day** – opens at the time in the time helper.
+
+    - **Sun angle** – opens as the rising sun passes the angle in the angle
+    helper.
+
+    - **Sunrise** – opens at sunrise, shifted by the offset helper (negative
+    is before sunrise, positive is after).
+  domain: automation
+  author: JaboTod
+  source_url: https://github.com/JaboTod/HomeAssistant/blob/main/blueprints/automation/local/shade_open_schedule.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    shades:
+      name: Shades
+      description: Pick individual shades, not a cover group and its members together.
+      selector:
+        entity:
+          domain: cover
+          multiple: true
+    settings:
+      name: Settings helpers
+      icon: mdi:tune
+      input:
+        mode_entity:
+          name: Open mode helper
+          description: >
+            A Dropdown helper with the options "Time of day", "Sun angle" and
+            "Sunrise".
+          selector:
+            entity:
+              domain: input_select
+        time_entity:
+          name: Open time helper
+          description: A time-only Date/Time helper, used in Time of day mode.
+          selector:
+            entity:
+              domain: input_datetime
+        angle_entity:
+          name: Open sun angle helper
+          description: A Number helper in degrees, used in Sun angle mode.
+          selector:
+            entity:
+              domain: input_number
+        offset_entity:
+          name: Sunrise offset helper
+          description: A Number helper in minutes, used in Sunrise mode. Negative is before sunrise.
+          selector:
+            entity:
+              domain: input_number
+    restrictions:
+      name: Restrictions
+      icon: mdi:pause-circle-outline
+      collapsed: true
+      input:
+        pause_entity:
+          name: Pause while on
+          description: Optional. Nothing happens while this helper is on, for example during a safety alarm.
+          default: ""
+          selector:
+            entity:
+              domain: input_boolean
+        hold_open_entity:
+          name: Don't open while on
+          description: Optional. The open is skipped while this helper is on, for example while guests are sleeping.
+          default: ""
+          selector:
+            entity:
+              domain: input_boolean
+
+mode: single
+max_exceeded: silent
+
+trigger_variables:
+  tv_angle_entity: !input angle_entity
+
+triggers:
+  - trigger: time_pattern
+    minutes: "/1"
+    id: tick
+    note: Checks the time helper (Time of day) and early sunrise opens (negative offset).
+  - trigger: sun
+    event: sunrise
+    id: sunrise
+    note: Sunrise opens with a zero or positive offset wait from here.
+  - trigger: template
+    value_template: >-
+      {% set e = state_attr('sun.sun', 'elevation') %}
+      {{ e is number and state_attr('sun.sun', 'rising') == true
+         and e > states(tv_angle_entity) | float(5) }}
+    id: angle
+    note: The rising sun has passed the angle helper.
+
+variables:
+  pause_entity: !input pause_entity
+  hold_open_entity: !input hold_open_entity
+  mode_entity: !input mode_entity
+  time_entity: !input time_entity
+  offset_entity: !input offset_entity
+  open_mode: "{{ states(mode_entity) }}"
+  offset: "{{ states(offset_entity) | int(0) }}"
+  this_minute: "{{ now().strftime('%H:%M') }}"
+  # Minutes to wait after sunrise before opening (positive offsets only).
+  wait_minutes: "{{ [offset, 0] | max }}"
+  should_open: >-
+    {% if open_mode == 'Time of day' %}
+      {{ trigger.id == 'tick' and states(time_entity)[:5] == this_minute }}
+    {% elif open_mode == 'Sun angle' %}
+      {{ trigger.id == 'angle' }}
+    {% elif open_mode == 'Sunrise' %}
+      {% if offset < 0 %}
+        {% set rising = as_datetime(state_attr('sun.sun', 'next_rising')) %}
+        {{ trigger.id == 'tick' and rising is not none
+           and (rising + timedelta(minutes=offset)) | as_local
+               | as_timestamp | timestamp_custom('%H:%M') == this_minute }}
+      {% else %}
+        {{ trigger.id == 'sunrise' }}
+      {% endif %}
+    {% else %}
+      false
+    {% endif %}
+
+conditions:
+  - condition: template
+    value_template: "{{ should_open }}"
+  - condition: template
+    value_template: "{{ pause_entity == '' or is_state(pause_entity, 'off') }}"
+  - condition: template
+    value_template: "{{ hold_open_entity == '' or is_state(hold_open_entity, 'off') }}"
+
+actions:
+  - delay:
+      minutes: "{{ wait_minutes if trigger.id == 'sunrise' else 0 }}"
+    note: Sunrise mode with a positive offset waits here after sunrise.
+  - condition: template
+    value_template: >-
+      {{ (pause_entity == '' or is_state(pause_entity, 'off'))
+         and (hold_open_entity == '' or is_state(hold_open_entity, 'off')) }}
+    note: Re-checked in case pause or hold turned on during the wait.
+  - action: cover.open_cover
+    target:
+      entity_id: !input shades

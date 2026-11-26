@@ -1,0 +1,215 @@
+blueprint:
+  name: Shade Schedule - Close
+  description: >
+    Closes window shades once a day. How it closes is picked from a dropdown
+    helper, so it can be changed from a dashboard:
+
+
+    - **Time of day** – closes at the time in the time helper.
+
+    - **Sun angle** – lowers the shades gradually as the setting sun drops
+    from the start angle to the fully-closed angle. Set both angles the same
+    to close all at once.
+
+    - **Sunset** – closes at sunset, shifted by the offset helper (negative is
+    before sunset, positive is after).
+
+
+    In Sun angle mode the position is worked out from the sun on every check,
+    so it picks up in the right place after a restart. A shade raised by hand
+    during the gradual close is left alone until the close finishes.
+  domain: automation
+  author: JaboTod
+  source_url: https://github.com/JaboTod/HomeAssistant/blob/main/blueprints/automation/local/shade_close_schedule.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    shades:
+      name: Shades
+      description: Pick individual shades that report position, not a cover group and its members together.
+      selector:
+        entity:
+          domain: cover
+          multiple: true
+    settings:
+      name: Settings helpers
+      icon: mdi:tune
+      input:
+        mode_entity:
+          name: Close mode helper
+          description: >
+            A Dropdown helper with the options "Time of day", "Sun angle" and
+            "Sunset".
+          selector:
+            entity:
+              domain: input_select
+        time_entity:
+          name: Close time helper
+          description: A time-only Date/Time helper, used in Time of day mode.
+          selector:
+            entity:
+              domain: input_datetime
+        start_angle_entity:
+          name: Start closing sun angle helper
+          description: A Number helper in degrees, used in Sun angle mode. Shades start lowering when the setting sun drops below it.
+          selector:
+            entity:
+              domain: input_number
+        end_angle_entity:
+          name: Fully closed sun angle helper
+          description: A Number helper in degrees, used in Sun angle mode. Shades are fully closed when the setting sun reaches it.
+          selector:
+            entity:
+              domain: input_number
+        offset_entity:
+          name: Sunset offset helper
+          description: A Number helper in minutes, used in Sunset mode. Negative is before sunset.
+          selector:
+            entity:
+              domain: input_number
+    tuning:
+      name: Fine tuning
+      icon: mdi:tune-vertical
+      collapsed: true
+      input:
+        min_step:
+          name: Smallest movement
+          description: In Sun angle mode, a shade waits until it is at least this far above its scheduled position, which limits how often the motors run.
+          default: 5
+          selector:
+            number: { min: 1, max: 25, unit_of_measurement: "%", mode: slider }
+        manual_margin:
+          name: Manual raise margin
+          description: >
+            In Sun angle mode, a shade this far above its scheduled position
+            counts as raised by hand and is left alone until the close
+            finishes. Set to 100 to keep pulling raised shades back down.
+          default: 15
+          selector:
+            number: { min: 5, max: 100, unit_of_measurement: "%", mode: slider }
+        pause_entity:
+          name: Pause while on
+          description: Optional. Nothing happens while this helper is on, for example during a safety alarm.
+          default: ""
+          selector:
+            entity:
+              domain: input_boolean
+
+mode: queued
+max: 10
+max_exceeded: silent
+
+trigger_variables:
+  tv_end_entity: !input end_angle_entity
+
+triggers:
+  - trigger: time_pattern
+    minutes: "/1"
+    id: tick
+    note: Time of day closes, early sunset closes (negative offset) and the gradual Sun angle steps.
+  - trigger: sun
+    event: sunset
+    id: sunset
+    note: Sunset closes with a zero or positive offset wait from here.
+  - trigger: template
+    value_template: >-
+      {% set e = state_attr('sun.sun', 'elevation') %}
+      {{ e is number and state_attr('sun.sun', 'rising') == false
+         and e < states(tv_end_entity) | float(0) }}
+    id: angle_end
+    note: The setting sun has reached the fully-closed angle.
+
+variables:
+  pause_entity: !input pause_entity
+  shades: !input shades
+  mode_entity: !input mode_entity
+  time_entity: !input time_entity
+  offset_entity: !input offset_entity
+  start_angle_entity: !input start_angle_entity
+  end_angle_entity: !input end_angle_entity
+  min_step: !input min_step
+  manual_margin: !input manual_margin
+  close_mode: "{{ states(mode_entity) }}"
+  offset: "{{ states(offset_entity) | int(0) }}"
+  this_minute: "{{ now().strftime('%H:%M') }}"
+  wait_minutes: "{{ [offset, 0] | max }}"
+  start_angle: "{{ states(start_angle_entity) | float(18) }}"
+  end_angle: "{{ states(end_angle_entity) | float(6) }}"
+  span: "{{ [start_angle - end_angle, 0.5] | max }}"
+  # Scheduled position while a Sun angle close is running, otherwise -1.
+  target: >-
+    {% set e = state_attr('sun.sun', 'elevation') %}
+    {% if close_mode == 'Sun angle' and e is number
+          and state_attr('sun.sun', 'rising') == false
+          and e > end_angle and e < start_angle %}
+      {{ (100 * (e - end_angle) / span) | round(0, 'floor') | int }}
+    {% else %}
+      -1
+    {% endif %}
+  # Shades above schedule, excluding those moving, offline, or raised by hand.
+  shades_to_move: >-
+    {% set ns = namespace(ids=[]) %}
+    {% set limit = [manual_margin, min_step + 2 * (100 / span)] | max %}
+    {% if target >= 0 %}
+      {% for shade in shades %}
+        {% set position = state_attr(shade, 'current_position') %}
+        {% if states(shade) in ['open', 'closed'] and position is number
+              and position - target >= min_step and position - target <= limit %}
+          {% set ns.ids = ns.ids + [shade] %}
+        {% endif %}
+      {% endfor %}
+    {% endif %}
+    {{ ns.ids }}
+  action_kind: >-
+    {% if close_mode == 'Time of day' %}
+      {{ 'close' if trigger.id == 'tick' and states(time_entity)[:5] == this_minute else 'none' }}
+    {% elif close_mode == 'Sunset' %}
+      {% if offset < 0 %}
+        {% set setting = as_datetime(state_attr('sun.sun', 'next_setting')) %}
+        {{ 'close' if trigger.id == 'tick' and setting is not none
+           and (setting + timedelta(minutes=offset)) | as_local
+               | as_timestamp | timestamp_custom('%H:%M') == this_minute
+           else 'none' }}
+      {% else %}
+        {{ 'close' if trigger.id == 'sunset' else 'none' }}
+      {% endif %}
+    {% elif close_mode == 'Sun angle' %}
+      {% if trigger.id == 'angle_end' %}
+        close
+      {% elif trigger.id == 'tick' and shades_to_move | count > 0 %}
+        step
+      {% else %}
+        none
+      {% endif %}
+    {% else %}
+      none
+    {% endif %}
+
+conditions:
+  - condition: template
+    value_template: "{{ action_kind != 'none' }}"
+  - condition: template
+    value_template: "{{ pause_entity == '' or is_state(pause_entity, 'off') }}"
+
+actions:
+  - choose:
+      - alias: Lower shades to the scheduled position
+        conditions:
+          - condition: template
+            value_template: "{{ action_kind == 'step' }}"
+        sequence:
+          - action: cover.set_cover_position
+            target:
+              entity_id: "{{ shades_to_move }}"
+            data:
+              position: "{{ target }}"
+    default:
+      - delay:
+          minutes: "{{ wait_minutes if trigger.id == 'sunset' else 0 }}"
+        note: Sunset mode with a positive offset waits here after sunset.
+      - condition: template
+        value_template: "{{ pause_entity == '' or is_state(pause_entity, 'off') }}"
+        note: Re-checked in case pause turned on during the wait.
+      - action: cover.close_cover
+        target:
+          entity_id: !input shades

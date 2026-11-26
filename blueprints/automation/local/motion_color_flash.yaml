@@ -219,3 +219,18 @@ actions:
     note: >-
       Restores each light to its captured pre-flash state. A light that was
       already in a flash color goes to the fallback white instead.
+  - variables:
+      should_be_off: >-
+        {{ original_states | selectattr('state', 'eq', 'off')
+           | map(attribute='entity_id') | list }}
+  - delay:
+      seconds: 30
+    note: >-
+      Some bulbs report "on" again a few seconds after a fade is cut short,
+      so wait, then turn off any light that was off before the flash.
+  - if:
+      - "{{ should_be_off | select('is_state', 'on') | list | length > 0 }}"
+    then:
+      - action: light.turn_off
+        target:
+          entity_id: "{{ should_be_off | select('is_state', 'on') | list }}"
